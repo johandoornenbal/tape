@@ -184,25 +184,28 @@ void comparisonChecks(const juce::ValueTree& learned) {
     auto checkBlind=[&] {
         for(auto* child:ui.editor->getChildComponent(0)->getChildren()) {
             const auto id=child->getComponentID();
-            check(child->isVisible()==(id=="nextBlindCompare" || id=="reveal"),"Blind mode leaked controls or meters");
+            check(child->isVisible()==(id=="blindOne" || id=="blindTwo" || id=="reveal"),"Blind mode leaked controls or meters");
         }
     };
     checkBlind();
     ui.editor.reset();
     ui.editor.reset(p->createEditor());
     checkBlind();
-    int last=-1;
-    for(int trial=0;trial<8;++trial) {
-        ui.click("nextBlindCompare");
-        last=static_cast<int>(snapshot(*p)["lastComparison"]);
-        check(last==0 || last==1,"Blind draw selected an invalid slot");
+    const auto first=static_cast<int>(snapshot(*p)["lastComparison"]);
+    check(first==0 || first==1,"Blind slot 1 has an invalid mapping");
+    int last=first;
+    for(const int number:{0,1,1,0,1}) {
+        const auto id=number==0?"blindOne":"blindTwo";
+        ui.click(id);
+        last=first ^ number;
         checkSound(last==0?crossModel:b,last);
+        check(dynamic_cast<juce::Button&>(ui.component(id)).getToggleState(),"Blind choice was not highlighted");
         checkBlind();
     }
     ui.click("reveal");
     const auto active=last==0?"recallA":"recallB";
     check(dynamic_cast<juce::Button&>(ui.component(active)).getToggleState(),"Reveal did not highlight the auditioned slot");
-    check(ui.component("blindCompare").isVisible() && !ui.component("nextBlindCompare").isVisible(),"Reveal did not restore the UI");
+    check(ui.component("blindCompare").isVisible() && !ui.component("blindOne").isVisible() && !ui.component("blindTwo").isVisible(),"Reveal did not restore the UI");
     checkSound(last==0?crossModel:b,last);
     auto session=snapshot(*p);
     ui.editor.reset();

@@ -124,11 +124,12 @@ Each snapshot includes the selected ToTape version, all version settings,
 and each version's learned LUFS compensation and Match ON/OFF state.
 Saving to an occupied slot replaces that snapshot.
 
-With both slots saved, **Blind Compare** hides the entire editor except for
-**Next Blind Compare** and **Reveal**. Entering blind mode and each press of
-**Next Blind Compare** independently draw A or B with equal odds. The same
-slot can play twice in a row. **Reveal** restores the interface while keeping
-the last draw active and highlighting its slot.
+With both slots saved, **Blind Compare** randomly assigns A and B to buttons
+**1** and **2** with equal odds for either assignment, then starts playback of
+slot **1**. The assignment stays fixed while you switch between the two
+numbered buttons. Only **1**, **2**, and **Reveal** are visible. **Reveal**
+restores the interface, highlights the active A/B slot, and keeps it playing.
+Each new blind session draws a fresh assignment.
 
 The DAW project saves both snapshots. Projects reopen in the normal view.
 
