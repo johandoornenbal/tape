@@ -102,7 +102,7 @@ require extra headroom; this feature is not a limiter. Relearn after changing th
 source or tape settings, including Input/Output Link adjustments.
 
 - **Match ON/OFF** enables the selected model's adjustment while retaining it.
-- **A: Original / B: Processed** compares the dry input with the processed path,
+- **Listen: Original / Listen: Processed** compares the dry input with the processed path,
   including matching when enabled. A 5 ms crossfade softens changes; Original
   has one sample of delay to align the plugin's fixed latency. The tape engine
   continues processing during Original A/B.
@@ -115,6 +115,22 @@ successful result. Host bypass pauses measurement. Failed or silent measurements
 keep the previous successful adjustment and report the reason. Older sessions
 load with no learned gain, so their sound stays unchanged. The output meters show
 the final audible output, after matching and A/B selection.
+
+## Settings A/B and blind comparison
+
+Set up a sound and learn its LUFS match if desired, then click **Save A**.
+Repeat for **Save B**. Click **A** or **B** to switch between the snapshots.
+Each snapshot includes the selected ToTape version, all version settings,
+and each version's learned LUFS compensation and Match ON/OFF state.
+Saving to an occupied slot replaces that snapshot.
+
+With both slots saved, **Blind Compare** hides the entire editor except for
+**Next Blind Compare** and **Reveal**. Entering blind mode and each press of
+**Next Blind Compare** independently draw A or B with equal odds. The same
+slot can play twice in a row. **Reveal** restores the interface while keeping
+the last draw active and highlighting its slot.
+
+The DAW project saves both snapshots. Projects reopen in the normal view.
 
 ## Build, sign, and install on your Mac
 

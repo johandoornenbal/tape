@@ -121,6 +121,99 @@ template<class T> void original(juce::AudioProcessor& p,int version) {
     }
     p.releaseResources();
 }
+void comparisonChecks(const juce::ValueTree& learned) {
+    std::unique_ptr<juce::AudioProcessor> p(createPluginFilter());
+    restore(*p,learned);
+    UI ui(*p);
+    check(!ui.component("blindCompare").isEnabled(),"Blind comparison requires two slots");
+    ui.select(9);
+    ui.click("saveA");
+    check(!ui.component("blindCompare").isEnabled(),"Blind comparison enabled with one slot");
+    const auto a=snapshot(*p);
+
+    param(*p,controls::id(9,8)).setValueNotifyingHost(.35f);
+    param(*p,controls::linkId(9)).setValueNotifyingHost(1);
+    ui.click("resetMatch");
+    learn<TapeEngine>(*p,ui,9);
+    ui.click("saveB");
+    const auto b=snapshot(*p);
+    check(std::abs(static_cast<double>(a[key(9,"matchDb")])-static_cast<double>(b[key(9,"matchDb")]))>1,
+          "The same tape model must have different learned gains in the comparison fixture");
+
+    auto checkSound=[&](const juce::ValueTree& expected,int slot) {
+        const auto current=snapshot(*p);
+        check(static_cast<int>(current["lastComparison"])==slot,"Wrong comparison slot selected");
+        for(const auto& child:expected) {
+            if(!child.hasProperty("id")) continue;
+            const auto paramId=child["id"];
+            const auto recalled=current.getChildWithProperty("id",paramId);
+            check(recalled.isValid() && recalled["value"]==child["value"],"Comparison lost a tape parameter");
+        }
+        for(int version:{7,8,9}) for(const char* property:{"matchDb","hasMatch","inputLufs","outputLufs"})
+            check(current[key(version,property)]==expected[key(version,property)],"Comparison lost learned LUFS state");
+    };
+    ui.click("recallA");
+    checkSound(a,0);
+
+    // Check compensation on the first block after recall, before a normal gain ramp would settle.
+    p->setProcessingPrecision(juce::AudioProcessor::doublePrecision);
+    p->prepareToPlay(48000,256);
+    TapeEngine direct;
+    direct.reset(48000);
+    ui.click("recallB");
+    checkSound(b,1);
+    for(int i=0;i<controls::count(9);++i)
+        direct.setParameter(i,param(*p,controls::id(9,i)).getValue());
+    juce::AudioBuffer<double> samples(2,256),expected(2,256);
+    juce::MidiBuffer midi;
+    fill(samples,0); expected.makeCopyOf(samples);
+    double* channels[]{expected.getWritePointer(0),expected.getWritePointer(1)};
+    direct.processDoubleReplacing(channels,channels,256);
+    p->processBlock(samples,midi);
+    const auto gain=std::pow(10.,static_cast<double>(b[key(9,"matchDb")])/20.);
+    for(int ch=0;ch<2;++ch) for(int i=0;i<256;++i)
+        check(std::abs(samples.getSample(ch,i)-expected.getSample(ch,i)*gain)<1.e-12,"Slot gain was not applied on switching");
+
+    // Saving another model to A retains B and carries the selected version with it.
+    ui.select(7);
+    ui.click("saveA");
+    const auto crossModel=snapshot(*p);
+    ui.click("recallB"); checkSound(b,1);
+    ui.click("recallA"); checkSound(crossModel,0);
+    ui.click("blindCompare");
+    auto checkBlind=[&] {
+        for(auto* child:ui.editor->getChildComponent(0)->getChildren()) {
+            const auto id=child->getComponentID();
+            check(child->isVisible()==(id=="nextBlindCompare" || id=="reveal"),"Blind mode leaked controls or meters");
+        }
+    };
+    checkBlind();
+    ui.editor.reset();
+    ui.editor.reset(p->createEditor());
+    checkBlind();
+    int last=-1;
+    for(int trial=0;trial<8;++trial) {
+        ui.click("nextBlindCompare");
+        last=static_cast<int>(snapshot(*p)["lastComparison"]);
+        check(last==0 || last==1,"Blind draw selected an invalid slot");
+        checkSound(last==0?crossModel:b,last);
+        checkBlind();
+    }
+    ui.click("reveal");
+    const auto active=last==0?"recallA":"recallB";
+    check(dynamic_cast<juce::Button&>(ui.component(active)).getToggleState(),"Reveal did not highlight the auditioned slot");
+    check(ui.component("blindCompare").isVisible() && !ui.component("nextBlindCompare").isVisible(),"Reveal did not restore the UI");
+    checkSound(last==0?crossModel:b,last);
+    auto session=snapshot(*p);
+    ui.editor.reset();
+    p.reset(createPluginFilter());
+    restore(*p,session);
+    ui.editor.reset(p->createEditor());
+    check(ui.component("blindCompare").isEnabled(),"Project lost comparison slots");
+    ui.click("recallA"); checkSound(crossModel,0);
+    ui.click("recallB"); checkSound(b,1);
+}
+
 int main() try {
     juce::ScopedJuceInitialiser_GUI init;
     std::unique_ptr<juce::AudioProcessor> p(createPluginFilter()); UI ui(*p);
@@ -206,5 +299,6 @@ int main() try {
         check(!static_cast<bool>(snapshot(*restored).getProperty(key(version,"hasMatch"))),"Legacy session has a learned adjustment");
         check(param(*restored,controls::originalId(version)).getValue()<.5f && param(*restored,controls::matchId(version)).getValue()>.5f,"Legacy matching defaults wrong");
     }
-    std::cout<<"Per-model learning, post-engine compensation, Original A/B, recall, reset isolation, switch cancellation, bypass pause and legacy defaults passed\n";
+    comparisonChecks(learned);
+    std::cout<<"Saved A/B and blind comparison, per-model learning, post-engine compensation, Original A/B, recall, reset isolation, switch cancellation, bypass pause and legacy defaults passed\n";
 } catch(const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }

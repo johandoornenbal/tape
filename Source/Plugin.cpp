@@ -117,6 +117,11 @@ public:
             activeVersion=version;
         }
         handleCommand(version);
+        if(comparisonChanged.exchange(false)) {
+            // Use the recalled settings and their own match gain on the same block.
+            gainSmooth.setCurrentAndTargetValue(targetGain(version));
+            blendSmooth.setCurrentAndTargetValue(original[static_cast<size_t>(version-7)]->load()>.5f?0.:1.);
+        }
         if(version==7) render(engine7,b,version);
         else if(version==8) render(engine8,b,version);
         else render(engine,b,version);
@@ -153,42 +158,73 @@ public:
     void changeProgramName(int,const juce::String&) override {}
     bool hasEditor() const override { return true; }
     juce::AudioProcessorEditor* createEditor() override;
+    void saveComparison(int slot) {
+        {
+            const juce::ScopedLock lock(getCallbackLock());
+            comparisons[static_cast<size_t>(slot)]=captureSound();
+            savedComparisons.fetch_or(1u << slot);
+            lastComparison=slot;
+        }
+        markComparisonChanged();
+    }
+    void recallComparison(int slot) {
+        {
+            // JUCE's VST3 wrapper uses this lock around processBlock.
+            const juce::ScopedLock lock(getCallbackLock());
+            const auto& saved=comparisons[static_cast<size_t>(slot)];
+            if(!saved.isValid()) return;
+            restoreSound(saved.createCopy());
+            comparisonChanged=true;
+            lastComparison=slot;
+        }
+        markComparisonChanged();
+    }
+    bool hasComparison(int slot) const { return (savedComparisons.load() & (1u << slot)) != 0; }
+    int selectedComparison() const { return lastComparison.load(); }
+    bool isBlind() const { return blind.load(); }
+    void startBlind() {
+        if(!hasComparison(0) || !hasComparison(1)) return;
+        blind=true;
+        nextBlind();
+    }
+    void nextBlind() {
+        if(isBlind()) recallComparison(random.nextInt(2));
+    }
+    void revealComparison() { blind=false; }
+
     void getStateInformation(juce::MemoryBlock& dst) override {
-        auto saved=state.copyState();
-        saved.setProperty("uiSize",uiSize.load(),nullptr);
-        for(int version=7;version<=9;++version) {
-            const auto prefix="v"+juce::String(version)+"_";
-            const auto& match=matches[static_cast<size_t>(version-7)];
-            saved.setProperty(prefix+"matchDb",match.db.load(),nullptr);
-            saved.setProperty(prefix+"hasMatch",match.learned.load(),nullptr);
-            saved.setProperty(prefix+"inputLufs",match.inputLufs.load(),nullptr);
-            saved.setProperty(prefix+"outputLufs",match.outputLufs.load(),nullptr);
+        juce::ValueTree saved;
+        {
+            const juce::ScopedLock lock(getCallbackLock());
+            saved=captureSound();
+            saved.setProperty("uiSize",uiSize.load(),nullptr);
+            saved.setProperty("lastComparison",lastComparison.load(),nullptr);
+            for(size_t i=0;i<comparisons.size();++i) {
+                if(!comparisons[i].isValid()) continue;
+                juce::ValueTree slot(slotTypes[i]);
+                slot.appendChild(comparisons[i].createCopy(),nullptr);
+                saved.appendChild(slot,nullptr);
+            }
         }
         if(auto xml=saved.createXml()) copyXmlToBinary(*xml,dst);
     }
     void setStateInformation(const void* data,int size) override {
-        if(auto xml=getXmlFromBinary(data,size); xml && xml->hasTagName(state.state.getType()))
-        {
+        if(auto xml=getXmlFromBinary(data,size); xml && xml->hasTagName(state.state.getType())) {
             auto restored=juce::ValueTree::fromXml(*xml);
+            const juce::ScopedLock lock(getCallbackLock());
+            for(size_t i=0;i<comparisons.size();++i) {
+                const auto slot=restored.getChildWithName(slotTypes[i]);
+                comparisons[i]=slot.getChildWithName(defaults.getType());
+                if(slot.isValid()) restored.removeChild(slot,nullptr);
+            }
+            savedComparisons=(comparisons[0].isValid()?1u:0u) | (comparisons[1].isValid()?2u:0u);
+            const auto selected=static_cast<int>(restored.getProperty("lastComparison",-1));
+            lastComparison=selected>=0 && selected<2 && hasComparison(selected)?selected:-1;
+            blind=false; comparisonChanged=false;
             uiSize=juce::jlimit(1,3,static_cast<int>(restored.getProperty("uiSize",2)));
-            // Legacy ToTape9 sessions have no version or extra banks. Supply defaults
-            // even when loading into an instance that previously selected another version.
-            for(const auto& child:defaults) {
-                const auto id=child.getProperty("id");
-                if(!restored.getChildWithProperty("id",id).isValid()) restored.addChild(child.createCopy(),-1,nullptr);
-            }
-            for(int version=7;version<=9;++version) {
-                const auto prefix="v"+juce::String(version)+"_";
-                auto& match=matches[static_cast<size_t>(version-7)];
-                const auto db=static_cast<float>(restored.getProperty(prefix+"matchDb",0.f));
-                match.db=std::isfinite(db)?juce::jlimit(-24.f,24.f,db):0.f;
-                match.learned=std::isfinite(db)&&static_cast<bool>(restored.getProperty(prefix+"hasMatch",false));
-                const auto in=static_cast<float>(restored.getProperty(prefix+"inputLufs",0.f));
-                const auto out=static_cast<float>(restored.getProperty(prefix+"outputLufs",0.f));
-                match.inputLufs=std::isfinite(in)?in:0.f; match.outputLufs=std::isfinite(out)?out:0.f;
-            }
-            command=4; learning=false; progress=0; learnResult=0;
-            state.replaceState(restored);
+            restored.removeProperty("uiSize",nullptr);
+            restored.removeProperty("lastComparison",nullptr);
+            restoreSound(restored);
         }
     }
     double targetGain(int version) const {
@@ -201,9 +237,13 @@ public:
         command=version*8+(learning.load() && learningVersion.load()==version?2:1);
     }
     void resetMatch() {
-        const auto version=selectedVersion();
-        matches[static_cast<size_t>(version-7)].clear();
-        learning=false; progress=0; learnResult=0; command=version*8+3; matchRevision.fetch_add(1);
+        {
+            const juce::ScopedLock lock(getCallbackLock());
+            const auto version=selectedVersion();
+            matches[static_cast<size_t>(version-7)].clear();
+            learning=false; progress=0; learnResult=0; command=version*8+3;
+        }
+        matchRevision.fetch_add(1);
     }
     std::array<TapeMatchState,3> matches;
     std::atomic<bool> learning{false};
@@ -217,6 +257,49 @@ public:
     std::atomic<uint32_t> meterSequence{0};
     std::atomic<double> meterTimeoutSeconds{.15};
 private:
+    juce::ValueTree captureSound() {
+        auto saved=state.copyState();
+        for(int version=7;version<=9;++version) {
+            const auto prefix="v"+juce::String(version)+"_";
+            const auto& match=matches[static_cast<size_t>(version-7)];
+            saved.setProperty(prefix+"matchDb",match.db.load(),nullptr);
+            saved.setProperty(prefix+"hasMatch",match.learned.load(),nullptr);
+            saved.setProperty(prefix+"inputLufs",match.inputLufs.load(),nullptr);
+            saved.setProperty(prefix+"outputLufs",match.outputLufs.load(),nullptr);
+        }
+        return saved;
+    }
+    void restoreSound(juce::ValueTree restored) {
+        // Legacy ToTape9 sessions have no version or extra banks. Supply defaults
+        // even when loading into an instance that previously selected another version.
+        for(const auto& child:defaults) {
+            const auto id=child.getProperty("id");
+            if(!restored.getChildWithProperty("id",id).isValid()) restored.addChild(child.createCopy(),-1,nullptr);
+        }
+        for(int version=7;version<=9;++version) {
+            const auto prefix="v"+juce::String(version)+"_";
+            auto& match=matches[static_cast<size_t>(version-7)];
+            const auto db=static_cast<float>(restored.getProperty(prefix+"matchDb",0.f));
+            match.db=std::isfinite(db)?juce::jlimit(-24.f,24.f,db):0.f;
+            match.learned=std::isfinite(db)&&static_cast<bool>(restored.getProperty(prefix+"hasMatch",false));
+            const auto in=static_cast<float>(restored.getProperty(prefix+"inputLufs",0.f));
+            const auto out=static_cast<float>(restored.getProperty(prefix+"outputLufs",0.f));
+            match.inputLufs=std::isfinite(in)?in:0.f; match.outputLufs=std::isfinite(out)?out:0.f;
+        }
+        command=4; learning=false; progress=0; learnResult=0;
+        state.replaceState(restored);
+    }
+    void markComparisonChanged() {
+        updateHostDisplay(ChangeDetails{}.withNonParameterStateChanged(true));
+    }
+
+    static constexpr const char* slotTypes[]{"ComparisonA","ComparisonB"};
+    std::array<juce::ValueTree,2> comparisons;
+    std::atomic<unsigned> savedComparisons{0};
+    std::atomic<int> lastComparison{-1};
+    std::atomic<bool> blind{false},comparisonChanged{false};
+    juce::Random random;
+
     void finishLearn() {
         const auto result=loudness.finish();
         if(result==LoudnessMatch::Result::success || result==LoudnessMatch::Result::limited) {
@@ -375,6 +458,29 @@ public:
             processor.updateHostDisplay(juce::AudioProcessor::ChangeDetails{}.withNonParameterStateChanged(true));
             if(sizeChanged) sizeChanged();
         };
+        for(auto* button : {&slotA,&slotB,&saveA,&saveB,&blindCompare,&nextBlind,&reveal}) {
+            addChildComponent(*button);
+            button->setColour(juce::TextButton::buttonColourId,style::ink.brighter(.15f));
+            button->setColour(juce::TextButton::buttonOnColourId,style::gold.darker(.15f));
+            button->setColour(juce::TextButton::textColourOffId,style::cream);
+            button->setColour(juce::TextButton::textColourOnId,style::ink);
+        }
+        slotA.setComponentID("recallA"); slotB.setComponentID("recallB");
+        saveA.setComponentID("saveA"); saveB.setComponentID("saveB");
+        blindCompare.setComponentID("blindCompare"); nextBlind.setComponentID("nextBlindCompare"); reveal.setComponentID("reveal");
+        slotA.setTooltip("Recall saved settings and LUFS compensation from slot A.");
+        slotB.setTooltip("Recall saved settings and LUFS compensation from slot B.");
+        saveA.setTooltip("Save the current settings and learned LUFS compensation to slot A.");
+        saveB.setTooltip("Save the current settings and learned LUFS compensation to slot B.");
+        blindCompare.setTooltip("Save both slots first. Then listen with the settings and meters hidden.");
+        const auto save=[this](int slot) { processor.saveComparison(slot); refreshComparison(); };
+        const auto recall=[this](int slot) { processor.recallComparison(slot); bindVersion(processor.selectedVersion()); refreshComparison(); refreshMatch(); };
+        saveA.onClick=[save] { save(0); }; saveB.onClick=[save] { save(1); };
+        slotA.onClick=[recall] { recall(0); }; slotB.onClick=[recall] { recall(1); };
+        blindCompare.onClick=[this] { processor.startBlind(); refreshComparison(); };
+        nextBlind.onClick=[this] { processor.nextBlind(); };
+        reveal.onClick=[this] { processor.revealComparison(); bindVersion(processor.selectedVersion()); refreshComparison(); refreshMatch(); };
+        refreshComparison();
         setSize(980,830); startTimerHz(60);
     }
     ~TapePanel() override { stopTimer(); setLookAndFeel(nullptr); }
@@ -390,12 +496,17 @@ public:
         linkToggle.setBounds(330,14,200,24);
         selector.setBounds(540,42,180,30);
         reset.setBounds(750,42,180,30);
+        slotA.setBounds(540,78,36,23); saveA.setBounds(581,78,58,23);
+        slotB.setBounds(649,78,36,23); saveB.setBounds(690,78,58,23);
+        blindCompare.setBounds(770,78,160,23);
+        nextBlind.setBounds(323,396,208,38); reveal.setBounds(543,396,114,38);
         learnButton.setBounds(48,729,140,28); resetMatchButton.setBounds(200,729,110,28);
         enableMatchButton.setBounds(322,729,110,28); originalButton.setBounds(444,729,140,28);
         matchReadout.setBounds(602,729,330,28); matchStatus.setBounds(48,764,884,20);
     }
     void paint(juce::Graphics& g) override {
         using namespace style;
+        if(blindVisible) { g.fillAll(ink); return; }
         g.fillAll(cream);
         g.setColour(ink); g.setFont(juce::FontOptions(11.f));
         g.drawText("YODO AUDIO    /    AIRWINDOWS DSP",32,17,650,20,juce::Justification::left);
@@ -433,16 +544,37 @@ public:
         g.drawText("STEREO  /  FLOAT / DOUBLE",700,796,248,24,juce::Justification::right);
     }
 private:
+    void updateVersionVisibility() {
+        linkToggle.setVisible(!blindVisible && shownVersion!=7);
+        for(size_t i=0;i<knobs.size();++i)
+            knobs[i].setVisible(!blindVisible && i<static_cast<size_t>(controls::count(shownVersion)));
+    }
+    void refreshComparison() {
+        const auto isBlind=processor.isBlind();
+        if(!visibilityReady || isBlind!=blindVisible) {
+            blindVisible=isBlind;
+            visibilityReady=true;
+            tooltip.hideTip();
+            for(auto* child:getChildren()) child->setVisible(isBlind==(child==&nextBlind || child==&reveal));
+            updateVersionVisibility();
+            repaint();
+        }
+        slotA.setEnabled(processor.hasComparison(0));
+        slotB.setEnabled(processor.hasComparison(1));
+        blindCompare.setEnabled(processor.hasComparison(0) && processor.hasComparison(1));
+        slotA.setToggleState(processor.selectedComparison()==0,juce::dontSendNotification);
+        slotB.setToggleState(processor.selectedComparison()==1,juce::dontSendNotification);
+    }
+
     void bindVersion(int version) {
         if(version==shownVersion) return;
         gainLinkAttachment.reset();
         enableMatchAttachment.reset(); originalAttachment.reset();
         for(auto& attachment:attachments) attachment.reset();
         shownVersion=version;
-        linkToggle.setVisible(version!=7);
+        updateVersionVisibility();
         for(int i=0;i<10;++i) {
             auto& slider=knobs[static_cast<size_t>(i)];
-            slider.setVisible(i<controls::count(version));
             if(i>=controls::count(version)) continue;
             slider.setName(controls::name(version,i));
             slider.setTooltip(juce::String(controls::tip(version,i))+" Double-click to reset.");
@@ -471,7 +603,7 @@ private:
         matchReadout.setText(learned?"Match "+trim:"Match -- dB",juce::dontSendNotification);
         learnButton.setButtonText(active?"Finish Learning":"Learn Match");
         enableMatchButton.setButtonText(enableMatchButton.getToggleState()?"Match ON":"Match OFF");
-        originalButton.setButtonText(originalButton.getToggleState()?"A: Original":"B: Processed");
+        originalButton.setButtonText(originalButton.getToggleState()?"Listen: Original":"Listen: Processed");
         juce::String text;
         if(active) text="ToTape"+juce::String(shownVersion)+" learning: "+juce::String(processor.progress.load(),1)+" / 15 s of audio";
         else if(processor.learnResult.load()==static_cast<int>(LoudnessMatch::Result::tooShort)) text="Not enough audio. Play at least 3 seconds and retry.";
@@ -508,6 +640,11 @@ private:
             if(sizeChanged) sizeChanged();
         }
         bindVersion(processor.selectedVersion());
+        refreshComparison();
+        if(blindVisible) {
+            lastMeterTime=juce::Time::getMillisecondCounterHiRes();
+            return;
+        }
         refreshMatch();
         const auto now=juce::Time::getMillisecondCounterHiRes();
         const auto elapsed=(now-lastMeterTime)*.001;
@@ -536,7 +673,10 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> selectorAttachment;
     int shownVersion=0;
     juce::TextButton reset;
-    juce::TextButton learnButton{"Learn Match"},resetMatchButton{"Reset Match"},enableMatchButton{"Match ON"},originalButton{"B: Processed"};
+    juce::TextButton learnButton{"Learn Match"},resetMatchButton{"Reset Match"},enableMatchButton{"Match ON"},originalButton{"Listen: Processed"};
+    juce::TextButton slotA{"A"},slotB{"B"},saveA{"Save A"},saveB{"Save B"};
+    juce::TextButton blindCompare{"Blind Compare"},nextBlind{"Next Blind Compare"},reveal{"Reveal"};
+    bool visibilityReady=false,blindVisible=false;
     juce::Label matchReadout,matchStatus;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> enableMatchAttachment,originalAttachment;
     juce::TooltipWindow tooltip{this,600};
